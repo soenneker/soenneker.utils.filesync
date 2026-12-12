@@ -42,7 +42,7 @@
         <None Include="..\..\LICENSE" Pack="true" PackagePath="\" />
         <None Include="..\..\icon.png" Pack="true" PackagePath="\" />
         <PackageReference Include="Soenneker.Extensions.FileInfo" Version="11.0.634" />
-        <PackageReference Include="Soenneker.Extensions.Stream" Version="11.0.193" />
+        <PackageReference Include="Soenneker.Extensions.Stream" Version="11.0.194" />
         <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1007" />
     </ItemGroup>
 </Project>
