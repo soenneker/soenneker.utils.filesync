@@ -43,6 +43,6 @@
         <None Include="..\..\icon.png" Pack="true" PackagePath="\" />
         <PackageReference Include="Soenneker.Extensions.FileInfo" Version="11.0.634" />
         <PackageReference Include="Soenneker.Extensions.Stream" Version="11.0.199" />
-        <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1010" />
+        <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1011" />
     </ItemGroup>
 </Project>
