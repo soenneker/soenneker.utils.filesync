@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Diagnostics.Contracts;
 using System.IO;
+using System.IO.Enumeration;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Soenneker.Extensions.FileInfo;
@@ -15,12 +16,23 @@ namespace Soenneker.Utils.FileSync;
 public sealed class FileUtilSync : IFileUtilSync
 {
     private readonly ILogger<FileUtilSync> _logger;
-    private readonly IDirectoryUtil _directoryUtil;
+    private static readonly EnumerationOptions _recursive = new()
+    {
+        RecurseSubdirectories = true,
+        IgnoreInaccessible = false,
+        AttributesToSkip = FileAttributes.ReparsePoint
+    };
+
+    private static readonly EnumerationOptions _recursiveSafe = new()
+    {
+        RecurseSubdirectories = true,
+        IgnoreInaccessible = true,
+        AttributesToSkip = FileAttributes.ReparsePoint
+    };
 
     public FileUtilSync(ILogger<FileUtilSync> logger, IDirectoryUtil directoryUtil)
     {
         _logger = logger;
-        _directoryUtil = directoryUtil;
     }
 
     /// <summary>
@@ -28,7 +40,12 @@ public sealed class FileUtilSync : IFileUtilSync
     /// </summary>
     /// <returns>The new temporary file's full path.</returns>
     [Pure]
-    public static string GetTempFileName() => System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString());
+    public static string GetTempFileName()
+    {
+        Span<char> name = stackalloc char[36];
+        Guid.NewGuid().TryFormat(name, out _);
+        return System.IO.Path.Join(System.IO.Path.GetTempPath(), name);
+    }
 
     public string Read(string path, bool log = true)
     {
@@ -92,11 +109,14 @@ public sealed class FileUtilSync : IFileUtilSync
     public void Delete(List<FileInfo> files, bool parallel = false, bool log = true)
     {
         if (parallel)
-            Parallel.For(0, files.Count, i => Delete(files[i].FullName, log));
+            DeleteParallel(files, log);
         else
             foreach (FileInfo file in files)
                 Delete(file.FullName, log);
     }
+
+    private void DeleteParallel(List<FileInfo> files, bool log) =>
+        Parallel.For(0, files.Count, i => Delete(files[i].FullName, log));
 
     public bool DeleteIfExists(string filename, bool log = true)
     {
@@ -220,23 +240,24 @@ public sealed class FileUtilSync : IFileUtilSync
         if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Copying directory {sourceDir} to {destinationDir}...", sourceDir, destinationDir);
         System.IO.Directory.CreateDirectory(destinationDir);
 
-        var options = new EnumerationOptions
+        // An entry is reported before its children. Create each target directory once
+        // and derive the relative path from the enumerator's normalized root.
+        var entries = new FileSystemEnumerable<(string Source, string Target, bool IsDirectory)>(sourceDir, (ref FileSystemEntry entry) =>
         {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = false,
-            AttributesToSkip = FileAttributes.ReparsePoint
-        };
+            string source = entry.ToFullPath();
+            int offset = entry.RootDirectory.Length;
+            if (!System.IO.Path.EndsInDirectorySeparator(entry.RootDirectory))
+                offset++;
+            string target = System.IO.Path.Join(destinationDir, source.AsSpan(offset));
+            return (source, target, entry.IsDirectory);
+        }, _recursive);
 
-        foreach (string dir in System.IO.Directory.EnumerateDirectories(sourceDir, "*", options))
+        foreach (var entry in entries)
         {
-            string dirToCreate = System.IO.Path.Combine(destinationDir, System.IO.Path.GetRelativePath(sourceDir, dir));
-            System.IO.Directory.CreateDirectory(dirToCreate);
-        }
-
-        foreach (string newPath in System.IO.Directory.EnumerateFiles(sourceDir, "*", options))
-        {
-            string destPath = System.IO.Path.Combine(destinationDir, System.IO.Path.GetRelativePath(sourceDir, newPath));
-            File.Copy(newPath, destPath, overwrite);
+            if (entry.IsDirectory)
+                System.IO.Directory.CreateDirectory(entry.Target);
+            else
+                File.Copy(entry.Source, entry.Target, overwrite);
         }
     }
 
@@ -246,8 +267,7 @@ public sealed class FileUtilSync : IFileUtilSync
         System.IO.Directory.CreateDirectory(destinationDirectory);
         foreach (string filePath in System.IO.Directory.EnumerateFiles(sourceDirectory))
         {
-            string fileName = System.IO.Path.GetFileName(filePath);
-            string destinationPath = System.IO.Path.Combine(destinationDirectory, fileName);
+            string destinationPath = System.IO.Path.Join(destinationDirectory, System.IO.Path.GetFileName(filePath.AsSpan()));
             File.Copy(filePath, destinationPath, overwrite);
         }
     }
@@ -263,14 +283,7 @@ public sealed class FileUtilSync : IFileUtilSync
     public string[] GetAllFileNamesInDirectoryRecursively(string directory, bool log = true)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Getting all files from directory ({directory}) recursively...", directory);
-        var options = new EnumerationOptions
-        {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = false,
-            AttributesToSkip = FileAttributes.ReparsePoint
-        };
-
-        return [.. System.IO.Directory.EnumerateFiles(directory, "*", options)];
+        return [.. System.IO.Directory.EnumerateFiles(directory, "*", _recursive)];
     }
 
     public List<FileInfo> GetAllFileInfoInDirectoryRecursivelySafe(string directory, bool log = true)
@@ -279,15 +292,8 @@ public sealed class FileUtilSync : IFileUtilSync
         var list = new List<FileInfo>();
         try
         {
-            var options = new EnumerationOptions
-            {
-                RecurseSubdirectories = true,
-                IgnoreInaccessible = true,
-                AttributesToSkip = FileAttributes.ReparsePoint
-            };
-
             var top = new DirectoryInfo(directory);
-            foreach (FileInfo file in top.EnumerateFiles("*", options))
+            foreach (FileInfo file in top.EnumerateFiles("*", _recursiveSafe))
                 list.Add(file);
         }
         catch (Exception e) when (e is DirectoryNotFoundException || e is UnauthorizedAccessException || e is PathTooLongException)
