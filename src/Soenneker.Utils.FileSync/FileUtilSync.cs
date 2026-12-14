@@ -136,17 +136,30 @@ public sealed class FileUtilSync : IFileUtilSync
     public void TryRemoveReadonlyAndArchiveAttributesFromAll(string directory, bool log = true)
     {
         if (log) _logger.LogInformation("Trying to remove readonly/archive in {dir} ...", directory);
-        List<FileInfo> files = GetAllFileInfoInDirectoryRecursivelySafe(directory, log);
-        foreach (FileInfo file in files)
+        const FileAttributes flags = FileAttributes.ReadOnly | FileAttributes.Archive;
+        try
         {
-            try
+            var entries = new FileSystemEnumerable<(string Path, FileAttributes Attributes)>(directory,
+                static (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.Attributes), _recursiveSafe)
             {
-                file.RemoveReadOnlyOrArchivedAttribute();
-            }
-            catch (Exception e)
+                ShouldIncludePredicate = static (ref FileSystemEntry entry) => !entry.IsDirectory && (entry.Attributes & flags) != 0
+            };
+
+            foreach (var entry in entries)
             {
-                _logger.LogError(e, "Could not remove attributes from file ({file}), skipping", file.FullName);
+                try
+                {
+                    File.SetAttributes(entry.Path, entry.Attributes & ~flags);
+                }
+                catch (Exception e)
+                {
+                    _logger.LogError(e, "Could not remove attributes from file ({file}), skipping", entry.Path);
+                }
             }
+        }
+        catch (Exception e) when (e is DirectoryNotFoundException or UnauthorizedAccessException or PathTooLongException)
+        {
+            _logger.LogWarning(e, e.Message);
         }
 
         if (log) _logger.LogTrace("Completed trying to remove readonly and archive from all files");
@@ -166,21 +179,39 @@ public sealed class FileUtilSync : IFileUtilSync
         }
     }
 
+    // Snapshot before deleting, keeping only full paths rather than FileInfo objects.
+    private List<string> GetDeletionPaths(string directory, bool log)
+    {
+        if (log && _logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Getting all files in {directory} recursively...", directory);
+
+        var paths = new List<string>();
+        try
+        {
+            foreach (string path in System.IO.Directory.EnumerateFiles(System.IO.Path.GetFullPath(directory), "*", _recursiveSafe))
+                paths.Add(path);
+        }
+        catch (Exception e) when (e is DirectoryNotFoundException or UnauthorizedAccessException or PathTooLongException)
+        {
+            _logger.LogWarning(e, e.Message);
+        }
+
+        return paths;
+    }
+
     public void TryDeleteAll(string directory, bool log = true)
     {
         if (log) _logger.LogInformation("Deleting all files in {dir} ...", directory);
-        List<FileInfo> files = GetAllFileInfoInDirectoryRecursivelySafe(directory, log);
-        foreach (FileInfo file in files)
-            TryDelete(file.FullName, log);
+        foreach (string path in GetDeletionPaths(directory, log))
+            TryDelete(path, log);
         if (log) _logger.LogTrace("Completed deleting all files");
     }
 
     public void DeleteAll(string directory, bool log = true)
     {
         if (log) _logger.LogInformation("Deleting all files in {directory} ...", directory);
-        List<FileInfo> files = GetAllFileInfoInDirectoryRecursivelySafe(directory, log);
-        foreach (FileInfo file in files)
-            Delete(file.FullName, log);
+        foreach (string path in GetDeletionPaths(directory, log))
+            Delete(path, log);
         if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Completed deleting all files from {directory}", directory);
     }
 
