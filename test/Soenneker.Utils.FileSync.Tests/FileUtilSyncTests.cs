@@ -1,3 +1,5 @@
+using System;
+using System.Linq;
 using System.IO;
 using Soenneker.Utils.FileSync.Abstract;
 using Soenneker.Tests.HostedUnit;
@@ -40,6 +42,45 @@ public class FileUtilSyncTests : HostedUnitTest
         finally
         {
             root.Delete(true);
+        }
+    }
+
+    [Test]
+    public void Line_reads_preserve_bom_line_endings_and_long_lines()
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            foreach (var encoding in new[] { System.Text.Encoding.UTF8, System.Text.Encoding.Unicode, System.Text.Encoding.UTF32 })
+            {
+                string text = "header\r\n\n" + new string('x', 9000) + "\rfin\u00E9";
+                System.IO.File.WriteAllText(path, text, encoding);
+                if (!_util.ReadAsLines(path).SequenceEqual(System.IO.File.ReadAllLines(path)))
+                    throw new IOException("Line content changed.");
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
+    public void Memory_writes_rewind_and_leave_the_source_open()
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            byte[] data = [1, 2, 3, 4];
+            using var source = new MemoryStream(data, 1, 2, false);
+            source.Position = 1;
+            _util.Write(path, source);
+            if (source.Position != source.Length || !System.IO.File.ReadAllBytes(path).AsSpan().SequenceEqual(data.AsSpan(1, 2)))
+                throw new IOException("Unexpected memory stream contents.");
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
         }
     }
 }

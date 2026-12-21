@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics.Contracts;
 using System.IO;
 using System.IO.Enumeration;
+using System.Text;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Soenneker.Extensions.FileInfo;
@@ -49,60 +50,82 @@ public sealed class FileUtilSync : IFileUtilSync
 
     public string Read(string path, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("{name} start for {path} ...", nameof(File.ReadAllText), path);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Start(_logger, nameof(File.ReadAllText), path, null);
         return File.ReadAllText(path);
     }
 
     public byte[] ReadToBytes(string path, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("{name} start for {path} ...", nameof(File.ReadAllBytes), path);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Start(_logger, nameof(File.ReadAllBytes), path, null);
         return File.ReadAllBytes(path);
     }
 
     public List<string> ReadAsLines(string path, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("{name} start for {path} ...", nameof(File.ReadAllLines), path);
-        return new List<string>(File.ReadLines(path));
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Start(_logger, nameof(File.ReadAllLines), path, null);
+        // StreamReader already buffers input. Avoid a second buffer on the file stream.
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+        long length = stream.CanSeek ? stream.Length : 0;
+        int bufferSize = length <= 4096 ? (int)Math.Clamp(length, 128, 2048) : 4096;
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize, leaveOpen: true);
+
+        string? first = reader.ReadLine();
+        if (first is null)
+            return [];
+
+        string? second = reader.ReadLine();
+        if (second is null)
+            return [first];
+
+        // Skip a possible header and bound the estimate for files with uneven line lengths.
+        int capacity = (int)Math.Clamp(length / Math.Max(second.Length + 1L, 4L), 2, 8192);
+        var lines = new List<string>(capacity) { first, second };
+        while (reader.ReadLine() is { } line)
+            lines.Add(line);
+
+        return lines;
     }
 
     public void WriteAllLines(string path, IEnumerable<string> lines, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("{name} start for {path} ...", nameof(File.WriteAllLines), path);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Start(_logger, nameof(File.WriteAllLines), path, null);
         File.WriteAllLines(path, lines);
     }
 
     public void Write(string path, string content, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("{name} start for {path} ...", nameof(File.WriteAllText), path);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Start(_logger, nameof(File.WriteAllText), path, null);
         File.WriteAllText(path, content);
     }
 
     public void Write(string path, Stream stream, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Writing stream to {path} ...", path);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.WriteStream(_logger, path, null);
         stream.ToStart();
-        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        // The built-in memory streams copy their data in one write.
+        int bufferSize = stream.GetType() == typeof(MemoryStream) || stream is ReadOnlyMemoryStream ? 1 : 4096;
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize);
         stream.CopyTo(fs);
     }
 
     public void Write(string path, byte[] byteArray, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("{name} start for {path} ...", nameof(File.WriteAllBytes), path);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Start(_logger, nameof(File.WriteAllBytes), path, null);
         File.WriteAllBytes(path, byteArray);
     }
 
     public bool Exists(string filename, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Checking if file exists: {filename} ...", filename);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Checking(_logger, filename, null);
         bool exists = File.Exists(filename);
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug(exists ? "File exists: {filename}" : "{filename} does not exist", filename);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) (exists ? FileSyncLog.Exists : FileSyncLog.Missing)(_logger, filename, null);
         return exists;
     }
 
     public void Delete(string filename, bool log = true)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("Deleting {filename} ...", filename);
+            FileSyncLog.Delete(_logger, filename, null);
         File.Delete(filename);
     }
 
@@ -120,7 +143,7 @@ public sealed class FileUtilSync : IFileUtilSync
 
     public bool DeleteIfExists(string filename, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Deleting file if it exists: {filename} ...", filename);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.DeleteIfExists(_logger, filename, null);
         if (!Exists(filename, log)) return false;
         Delete(filename, log);
         return true;
@@ -128,14 +151,14 @@ public sealed class FileUtilSync : IFileUtilSync
 
     public bool TryDeleteIfExists(string filename, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Trying to delete file if it exists: {filename} ...", filename);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.TryDeleteIfExists(_logger, filename, null);
         if (!Exists(filename, log)) return false;
         return TryDelete(filename, log);
     }
 
     public void TryRemoveReadonlyAndArchiveAttributesFromAll(string directory, bool log = true)
     {
-        if (log) _logger.LogInformation("Trying to remove readonly/archive in {dir} ...", directory);
+        if (log && _logger.IsEnabled(LogLevel.Information)) _logger.LogInformation("Trying to remove readonly/archive in {dir} ...", directory);
         const FileAttributes flags = FileAttributes.ReadOnly | FileAttributes.Archive;
         try
         {
@@ -162,7 +185,7 @@ public sealed class FileUtilSync : IFileUtilSync
             _logger.LogWarning(e, e.Message);
         }
 
-        if (log) _logger.LogTrace("Completed trying to remove readonly and archive from all files");
+        if (log && _logger.IsEnabled(LogLevel.Trace)) _logger.LogTrace("Completed trying to remove readonly and archive from all files");
     }
 
     public bool TryRemoveReadonlyAndArchiveAttribute(string fileName, bool log = true)
@@ -183,7 +206,7 @@ public sealed class FileUtilSync : IFileUtilSync
     private List<string> GetDeletionPaths(string directory, bool log)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("Getting all files in {directory} recursively...", directory);
+            FileSyncLog.Listing(_logger, directory, null);
 
         var paths = new List<string>();
         try
@@ -201,23 +224,23 @@ public sealed class FileUtilSync : IFileUtilSync
 
     public void TryDeleteAll(string directory, bool log = true)
     {
-        if (log) _logger.LogInformation("Deleting all files in {dir} ...", directory);
+        if (log && _logger.IsEnabled(LogLevel.Information)) _logger.LogInformation("Deleting all files in {dir} ...", directory);
         foreach (string path in GetDeletionPaths(directory, log))
             TryDelete(path, log);
-        if (log) _logger.LogTrace("Completed deleting all files");
+        if (log && _logger.IsEnabled(LogLevel.Trace)) _logger.LogTrace("Completed deleting all files");
     }
 
     public void DeleteAll(string directory, bool log = true)
     {
-        if (log) _logger.LogInformation("Deleting all files in {directory} ...", directory);
+        if (log && _logger.IsEnabled(LogLevel.Information)) _logger.LogInformation("Deleting all files in {directory} ...", directory);
         foreach (string path in GetDeletionPaths(directory, log))
             Delete(path, log);
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Completed deleting all files from {directory}", directory);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Deleted(_logger, directory, null);
     }
 
     public bool TryDelete(string filename, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Trying to delete {filename} ...", filename);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.TryDelete(_logger, filename, null);
         try
         {
             File.Delete(filename);
@@ -234,29 +257,29 @@ public sealed class FileUtilSync : IFileUtilSync
     {
         if (source == target)
         {
-            if (log) _logger.LogWarning("Not moving file ({source}) because source = target", source);
+            if (log && _logger.IsEnabled(LogLevel.Warning)) _logger.LogWarning("Not moving file ({source}) because source = target", source);
             return;
         }
 
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Moving {source} to {target} ...", source, target);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Move(_logger, source, target, null);
         File.Move(source, target);
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Finished moving {source} to {target}", source, target);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Moved(_logger, source, target, null);
     }
 
     public void Copy(string source, string target, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Copying {source} to {target} ...", source, target);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Copy(_logger, source, target, null);
         File.Copy(source, target);
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Finished copying {source} to {target}", source, target);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Copied(_logger, source, target, null);
     }
 
     public bool TryCopy(string source, string target, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Trying to copy {source} to {target} ...", source, target);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.TryCopy(_logger, source, target, null);
         try
         {
             File.Copy(source, target);
-            if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Finished copying {source} to {target}", source, target);
+            if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Copied(_logger, source, target, null);
             return true;
         }
         catch (Exception e)
@@ -268,24 +291,21 @@ public sealed class FileUtilSync : IFileUtilSync
 
     public void CopyRecursively(string sourceDir, string destinationDir, bool overwrite = true, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Copying directory {sourceDir} to {destinationDir}...", sourceDir, destinationDir);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.CopyDirectory(_logger, sourceDir, destinationDir, null);
         System.IO.Directory.CreateDirectory(destinationDir);
 
         // An entry is reported before its children. Create each target directory once
         // and derive the relative path from the enumerator's normalized root.
-        var entries = new FileSystemEnumerable<(string Source, string Target, bool IsDirectory)>(sourceDir, (ref FileSystemEntry entry) =>
+        var entries = new FileSystemEnumerable<(string? Source, string Target)>(sourceDir, (ref FileSystemEntry entry) =>
         {
-            string source = entry.ToFullPath();
-            int offset = entry.RootDirectory.Length;
-            if (!System.IO.Path.EndsInDirectorySeparator(entry.RootDirectory))
-                offset++;
-            string target = System.IO.Path.Join(destinationDir, source.AsSpan(offset));
-            return (source, target, entry.IsDirectory);
+            ReadOnlySpan<char> parent = entry.Directory[entry.RootDirectory.Length..].TrimStart(System.IO.Path.DirectorySeparatorChar);
+            string target = System.IO.Path.Join(destinationDir, parent, entry.FileName);
+            return (entry.IsDirectory ? null : entry.ToFullPath(), target);
         }, _recursive);
 
         foreach (var entry in entries)
         {
-            if (entry.IsDirectory)
+            if (entry.Source is null)
                 System.IO.Directory.CreateDirectory(entry.Target);
             else
                 File.Copy(entry.Source, entry.Target, overwrite);
@@ -313,18 +333,21 @@ public sealed class FileUtilSync : IFileUtilSync
 
     public string[] GetAllFileNamesInDirectoryRecursively(string directory, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Getting all files from directory ({directory}) recursively...", directory);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.ListNames(_logger, directory, null);
         return [.. System.IO.Directory.EnumerateFiles(directory, "*", _recursive)];
     }
 
     public List<FileInfo> GetAllFileInfoInDirectoryRecursivelySafe(string directory, bool log = true)
     {
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Getting all FileInfos in {directory} recursively...", directory);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.ListInfo(_logger, directory, null);
         var list = new List<FileInfo>();
         try
         {
-            var top = new DirectoryInfo(directory);
-            foreach (FileInfo file in top.EnumerateFiles("*", _recursiveSafe))
+            var files = new FileSystemEnumerable<FileInfo>(directory, static (ref entry) => (FileInfo)entry.ToFileSystemInfo(), _recursiveSafe)
+            {
+                ShouldIncludePredicate = static (ref entry) => !entry.IsDirectory
+            };
+            foreach (FileInfo file in files)
                 list.Add(file);
         }
         catch (Exception e) when (e is DirectoryNotFoundException || e is UnauthorizedAccessException || e is PathTooLongException)
@@ -332,7 +355,7 @@ public sealed class FileUtilSync : IFileUtilSync
             _logger.LogWarning(e, e.Message);
         }
 
-        if (log && _logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug("Completed getting all files in {directory}, number: {number}", directory, list.Count);
+        if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.ListedInfo(_logger, directory, list.Count, null);
         return list;
     }
 
