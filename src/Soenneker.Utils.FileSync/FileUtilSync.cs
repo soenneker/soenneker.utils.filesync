@@ -1,8 +1,11 @@
 ﻿using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics.Contracts;
 using System.IO;
 using System.IO.Enumeration;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -13,7 +16,6 @@ using Soenneker.Utils.FileSync.Abstract;
 
 namespace Soenneker.Utils.FileSync;
 
-///<inheritdoc cref="IFileUtilSync"/>
 public sealed class FileUtilSync : IFileUtilSync
 {
     private readonly ILogger<FileUtilSync> _logger;
@@ -60,12 +62,188 @@ public sealed class FileUtilSync : IFileUtilSync
         return File.ReadAllBytes(path);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public List<string> ReadAsLines(string path, bool log = true)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug)) FileSyncLog.Start(_logger, nameof(File.ReadAllLines), path, null);
-        // StreamReader already buffers input. Avoid a second buffer on the file stream.
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
-        long length = stream.CanSeek ? stream.Length : 0;
+        if (!stream.CanSeek)
+            return ReadWithEncodingDetection(stream, 0);
+
+        long length = stream.Length;
+        char[]? characters = null;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent((int)Math.Clamp(length, 128, 4096));
+        try
+        {
+            int read = stream.Read(buffer);
+            if (read == 0)
+                return [];
+
+            int start = buffer.AsSpan(0, read).StartsWith(Encoding.UTF8.Preamble) ? 3 : 0;
+            if (start == 0 && buffer[0] is (0x00 or 0xEF or 0xFE or 0xFF))
+            {
+                stream.Position = 0;
+                return ReadWithEncodingDetection(stream, length);
+            }
+
+            int capacity = read == length ? CountLines(buffer.AsSpan(start, read - start)) : 0;
+            string?[]? singleCharacters = null;
+            var lines = new List<string>(capacity);
+            int pending = 0;
+            bool skipLineFeed = false;
+            do
+            {
+                int end = pending + read;
+                if (skipLineFeed && buffer[0] == '\n')
+                    start++;
+                skipLineFeed = false;
+
+                // CR and LF cannot be part of a multibyte UTF-8 character. Keep incomplete
+                // lines as bytes, including any partial character, until the next block.
+                int search = Math.Max(start, pending);
+                // ASCII byte offsets correspond exactly to UTF-16 offsets. Widen a block
+                // once instead of invoking the UTF-8 decoder for every short line.
+                bool ascii = end is >= 256 and <= 4096 && end <= length && Ascii.IsValid(buffer.AsSpan(start, end - start));
+                if (ascii)
+                {
+                    characters ??= ArrayPool<char>.Shared.Rent((int)Math.Clamp(length, 256, 4096));
+                    Ascii.ToUtf16(buffer.AsSpan(start, end - start), characters.AsSpan(start), out _);
+                }
+
+                bool checkRun = true;
+                while (search < end)
+                {
+                    int offset = buffer.AsSpan(search, end - search).IndexOfAny((byte)'\r', (byte)'\n');
+                    if (offset < 0)
+                        break;
+
+                    int separator = search + offset;
+                    if (capacity == 0 && lines.Count == 1)
+                        lines.EnsureCapacity((int)Math.Clamp(length / Math.Max(separator - start + 1L, 4L), 2, 8192));
+
+                    int lineStart = start;
+                    string line;
+                    if (separator == start + 1 && buffer[start] < 128 && length >= 512 && (capacity == 0 || length < 8L * capacity))
+                    {
+                        singleCharacters ??= new string?[128];
+                        line = singleCharacters[buffer[start]] ??= ((char)buffer[start]).ToString();
+                    }
+                    else if (ascii)
+                    {
+                        line = new string(characters.AsSpan(start, separator - start));
+                    }
+                    else
+                    {
+                        line = Encoding.UTF8.GetString(buffer, start, separator - start);
+                    }
+
+                    lines.Add(line);
+                    start = separator + 1;
+                    if (buffer[separator] == '\r')
+                    {
+                        if (start == end)
+                            skipLineFeed = true;
+                        else if (buffer[start] == '\n')
+                            start++;
+                    }
+
+                    // Skip the header and check once per block for consecutive copies.
+                    if (checkRun && lines.Count > 1 && end - start >= 32)
+                    {
+                        checkRun = false;
+                        start += AppendCopies(lines, line, buffer.AsSpan(lineStart, end - lineStart), start - lineStart);
+                    }
+
+                    search = start;
+                }
+
+                pending = end - start;
+                if (pending == buffer.Length && stream.Position == length)
+                    break;
+
+                // A very large multibyte line can exceed the maximum byte array length.
+                // Hand it back to the character-based reader before the rental grows too large.
+                if (pending == buffer.Length && pending >= 1024 * 1024)
+                {
+                    // Resume at this line without treating an embedded U+FEFF as a file preamble.
+                    stream.Position -= pending;
+                    using var reader = new StreamReader(stream, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
+                    while (reader.ReadLine() is { } remaining)
+                        lines.Add(remaining);
+
+                    return lines;
+                }
+
+                if (pending == buffer.Length)
+                {
+                    byte[] larger = ArrayPool<byte>.Shared.Rent(checked(pending + 1));
+                    buffer.CopyTo(larger, 0);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = larger;
+                }
+                else if (pending > 0 && start > 0)
+                    buffer.AsSpan(start, pending).CopyTo(buffer);
+
+                start = 0;
+                read = stream.Read(buffer.AsSpan(pending));
+            } while (read != 0);
+
+            if (pending > 0)
+                lines.Add(Encoding.UTF8.GetString(buffer, 0, pending));
+
+            return lines;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            if (characters is not null)
+                ArrayPool<char>.Shared.Return(characters);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int CountLines(ReadOnlySpan<byte> contents)
+    {
+        int count = contents.Count((byte)'\n');
+        if (!contents.IsEmpty && contents[^1] != '\n')
+            count++;
+
+        // Count standalone CRs. A trailing CR is included by the final-line check above.
+        while (contents.Length > 1)
+        {
+            int cr = contents[..^1].IndexOf((byte)'\r');
+            if (cr < 0)
+                break;
+
+            if (contents[cr + 1] != '\n')
+                count++;
+
+            contents = contents[(cr + 1)..];
+        }
+
+        return count;
+    }
+
+    private static int AppendCopies(List<string> lines, string line, ReadOnlySpan<byte> block, int stride)
+    {
+        ReadOnlySpan<byte> tail = block[stride..];
+        int copies = tail.CommonPrefixLength(block) / stride;
+        int after = copies * stride;
+        // Leave a potential CRLF pair to the normal loop, even when split across blocks.
+        if (copies > 0 && block[stride - 1] == '\r' && (after == tail.Length || tail[after] == '\n'))
+            copies--;
+
+        if (copies == 0)
+            return 0;
+
+        int count = lines.Count;
+        CollectionsMarshal.SetCount(lines, checked(count + copies));
+        CollectionsMarshal.AsSpan(lines)[count..].Fill(line);
+        return copies * stride;
+    }
+
+    private static List<string> ReadWithEncodingDetection(FileStream stream, long length)
+    {
         int bufferSize = length <= 4096 ? (int)Math.Clamp(length, 128, 2048) : 4096;
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize, leaveOpen: true);
 

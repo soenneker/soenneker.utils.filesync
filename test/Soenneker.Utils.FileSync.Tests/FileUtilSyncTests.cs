@@ -18,6 +18,61 @@ public class FileUtilSyncTests : HostedUnitTest
     }
 
     [Test]
+    public void Large_line_fallback_keeps_the_prefix_and_embedded_bom()
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            string text = "first\nsecond\n\uFEFF" + new string('x', 1100000) + "\nend";
+            System.IO.File.WriteAllText(path, text);
+            if (!_util.ReadAsLines(path).SequenceEqual(System.IO.File.ReadAllLines(path)))
+                throw new IOException("Large line fallback changed the contents.");
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
+    public void Batched_lines_keep_split_crlf_and_malformed_trailing_bytes()
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            string text = string.Concat(Enumerable.Repeat("foo\r", 16384)) + "\na\nb\nc\n";
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(text);
+            System.IO.File.WriteAllBytes(path, [..bytes, 0xE2, 0x82]);
+            if (!_util.ReadAsLines(path).SequenceEqual(System.IO.File.ReadAllLines(path)))
+                throw new IOException("Repeated lines or final malformed character changed.");
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
+    [Arguments("\r\n")]
+    [Arguments("\r")]
+    [Arguments("\U0001F600\n")]
+    public void Handles_line_and_character_boundaries_in_utf8_blocks(string boundary)
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            string text = new string('x', 65535) + boundary + "\r\n" + new string('y', 150000) + "\nlast";
+            System.IO.File.WriteAllText(path, text);
+            if (!_util.ReadAsLines(path).SequenceEqual(System.IO.File.ReadAllLines(path)))
+                throw new IOException("Unexpected line contents at a buffer boundary.");
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
     [Arguments(true)]
     [Arguments(false)]
     public void Recursive_copy_preserves_nested_files_and_empty_directories(bool trailingSeparator)
